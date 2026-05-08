@@ -367,7 +367,14 @@ The cold-lane scheduler tracks Batch API quota (a separate set of counters: `llm
 
 The scheduler is the gate, the gate is enforced atomically, the reservation pattern prevents concurrent over-commit, and reconciliation corrects estimation errors on every call. A 1,000-call burst arrives, the scheduler grants the first ~60 calls/min, the rest get `Wait` and are dispatched in the following minutes. No 429s reach the LLM provider; no 429s reach the caller (the FastAPI endpoint returned 202 long before any LLM call was attempted).
 
-The load-simulation test in the implementation phase will assert exactly this: dispatch 1,000 mock interactions in under 1 second, observe the LLM mock's call rate, assert it never exceeds 90,000 tokens/min or 500 requests/min in any 60-second sliding window.
+The load-simulation test (`tests/test_load_ac1.py`) asserts exactly this. Four sub-tests covering different facets of the invariant:
+
+1. **1,000-call burst, no over-commit (~80ms).** 1,000 concurrent `acquire` calls at the production ceiling. Asserts: zero exceptions, granted tokens never exceed 90K, RPM never exceeds 500, exactly 60 grants fit. The strongest AC1 statement, in pure-scheduler form.
+2. **Under-ceiling integration (~150ms).** 50 workers × 1,500 tokens (75K, fits under ceiling) all complete via the mock LLM.
+3. **Over-burst soak (~1.5s).** 100 workers compete for 60 slots, retry on Wait. Asserts mock LLM rate, sampled across any sliding 60-second window, never exceeded the ceiling. ≥60 complete; surplus 40 give up gracefully.
+4. **Multi-customer (~3.6s).** Three concurrent customers at sub-ceiling demand all complete; per-customer counters independently accurate (supports AC2).
+
+A note on test design: the doc text says "1,000 mock interactions" because that is the invariant the design promises. The test implements that invariant via the acquire-only path rather than full retry-to-completion — at the production 90K TPM ceiling, 1,000 full-completion would take ~17 minutes of wall time (60 grants/min × 17 = 1,020). The acquire-only variant proves the same property in 80ms because the Lua atomicity is what guarantees the bound, not the retry loop. The over-burst soak (sub-test 3) covers the worker-loop integration shape.
 
 ---
 
