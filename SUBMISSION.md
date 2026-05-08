@@ -510,8 +510,10 @@ The outputs are written to `interactions.interaction_metadata.triage` (auditable
 | Lane | When triage emits this | Action | Token cost |
 |---|---|---|---|
 | **skip** | Heuristic match OR Stage B confidence ≥ 0.95 on a low-value disposition | Direct result write, no LLM | 0 |
-| **hot** | Stage B confidence ≥ 0.7 on a hot disposition (rebook/demo/escalation) | Hot stream → full-model individual analysis | ~1,500 (full model) |
+| **hot** | Stage B confidence ≥ **0.5** (v1 zero-shot) / **≥ 0.7** (v2 fine-tuned) on a hot disposition (rebook/demo/escalation) | Hot stream → full-model individual analysis | ~1,500 (full model) |
 | **cold** | Everything else | Cold queue → mini-model batched analysis with dedup | ~150 (mini model, often 0 with cache hit) |
+
+The v1 hot threshold of 0.5 is empirically tuned: softmax over a 7-label embedding classifier produces flatter probability distributions than a fine-tuned cross-encoder, so 0.5 is what actually correlates with the right routing decisions on the test fixtures. v2 fine-tuning lifts the threshold back to the doc-default 0.7. See `src/services/triage.py:HOT_CONFIDENCE_THRESHOLD`.
 
 The hot-lane disposition list is configuration, not code: it lives in a `lane_policy` table and is hot-reloaded by the triage worker every 30 seconds. A customer that wants `escalation_needed` to be the *only* hot disposition can configure that without redeployment. AC8 (short transcripts skip LLM quota) is handled here in Stage A.
 
@@ -519,8 +521,10 @@ The hot-lane disposition list is configuration, not code: it lives in a `lane_po
 
 A call classified `cold` with low confidence (say, the Hinglish ambiguous case in `sample_transcripts.json` where the model is 0.55 sure it's `considering`) carries a real risk of being a missed hot disposition. The rule:
 
-- If `confidence < 0.6` AND `tentative_call_stage` is *anywhere near* a hot disposition (e.g., contains the word "book", "demo", "schedule", "callback"), the lane is upgraded to **hot** even if the predicted disposition is cold.
-- A small ~5% of cold traffic is upgraded this way. The token cost is minimal; the cost of missing a real rebook is high.
+- If `confidence < 0.6` AND `tentative_call_stage` is *anywhere near* a hot disposition, the lane is upgraded to **hot** even if the predicted disposition is cold. The keyword list lives in two clusters:
+  - **Booking / scheduling cues:** `book`, `demo`, `schedule`, `callback`, `appointment`. Catches missed `rebook_confirmed` and `demo_booked`.
+  - **Escalation cues:** `manager`, `complaint`, `escalate`, `unacceptable`, `refund`. Discovered necessary during testing: zero-shot models conflate `escalation_needed` with `callback_requested` because "have someone call me back" appears in both — keyword salvage prevents missing real escalations.
+- A small ~5% of cold traffic is upgraded this way. The token cost is minimal; the cost of missing a real rebook (or an angry customer who needed the manager) is high.
 
 This is the only place where business value (the cost of a missed booking ≫ the cost of a redundant LLM call) is encoded directly into the architecture.
 
