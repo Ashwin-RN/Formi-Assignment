@@ -590,7 +590,7 @@ attempt 6:   240 seconds
 attempt 7:   480 seconds    (max ~10 minutes total)
 ```
 
-Each attempt carries ±20% jitter to prevent thundering-herd retries when many calls end at the same second. After attempt 7 fails, the entry is moved to `recording_dead_letter` (a Postgres table) and an alert event fires. The interaction itself is not blocked — it has long since received its analysis result.
+Each attempt carries ±20% jitter to prevent thundering-herd retries when many calls end at the same second. The jitter is clamped to a minimum of 1 second per attempt — protects against pathological cases where a small base delay × negative jitter rounds to zero and produces a tight retry loop. After attempt 7 fails, the entry is moved to `recording_dead_letter` (a Postgres table) and an alert event fires. The interaction itself is not blocked — it has long since received its analysis result.
 
 The choice of 7 attempts is deliberate: real Exotel delays under load are 60–90s; pushing to 10 minutes is a safety margin that catches almost all delivery delays without being so generous that genuinely-failed recordings sit in the queue for hours.
 
