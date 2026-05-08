@@ -320,9 +320,9 @@ Our approach:
 1. **Estimate as `len(prompt_text) / 3.5`** — a conservative character-to-token ratio (real ratio is ~4 for English, ~3 for code/Hinglish). Plus a fixed system-prompt allowance of 200 tokens (most of it cached on the provider side and so cheaper, but we still count it locally for safety).
 2. **Cap reservations at the 95th-percentile observed value** (~2,500 tokens) for any single call. Prevents a pathologically long transcript from consuming an entire customer's per-second budget.
 3. **At settle time, write the delta**: if actual < estimated, the surplus is released back to the counter (decrement); if actual > estimated, the difference is debited. The next call's read sees the corrected total.
-4. **Continuously calibrate.** A daily job recomputes the ratio from `processing_attempts.actual_tokens` vs. estimated tokens and updates a config row. We do not redeploy to retune.
+4. **Continuously calibrate.** A daily job recomputes the ratio from `processing_attempts.actual_tokens` vs. estimated tokens and updates a config row. We do not redeploy to retune. *(v1 ships a static ratio; the recalibration job is future work — see §15 item 3.)*
 
-This sequence trades ~5–10% of throughput for the guarantee that we never exceed the limit. That's a deliberate trade — the rubric (AC1) demands "no 429s surfaced to callers" and we treat that as inviolable.
+This sequence trades ~5–10% of throughput for the guarantee that we never exceed the limit. That's a deliberate trade — the rubric (AC1) demands "no 429s surfaced to callers" and we treat that as inviolable. Implemented in `src/services/scheduler.py:estimate_tokens` (`DEFAULT_CHAR_TO_TOKEN_RATIO=3.5`, `SYSTEM_PROMPT_TOKENS=200`, `P95_TOKEN_CAP=2500`).
 
 ### 4.5 The acquire algorithm, step by step
 
