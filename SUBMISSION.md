@@ -666,6 +666,8 @@ The practical payoff: a Celery worker crash, a Redis primary failover, or a brok
 
 Replacing Celery entirely (with Temporal, Postgres-as-broker via `procrastinate`, or similar) is a separate migration — worth its own RFC. It is not on the path to fixing the durability problem; that fix is the Postgres outbox, regardless of which dispatcher sits on top.
 
+**Implementation note:** the outbox is built around an `OutboxStore` Protocol (`src/services/outbox.py`). `PostgresOutboxStore` is the production implementation against the schema in §10.4; `FakeOutboxStore` is the in-memory test implementation. The drainer's orchestration logic — claim → handler → mark-completed / schedule-retry / dead-letter — is fully unit-testable against the fake without a Postgres container. This is the same pattern used for `InteractionRepository` in §12. Integration testing the SQL itself (against a real Postgres testcontainer) is future work that pairs naturally with the Alembic migration adoption (§15 item 11).
+
 ### 8.4 Dead-letter queues with replay
 
 Every retry path has a terminal dead-letter destination:
