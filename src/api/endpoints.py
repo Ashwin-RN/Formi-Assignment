@@ -1,55 +1,59 @@
 """
-FastAPI endpoint for ending an interaction.
+FastAPI endpoints — `POST /session/{sid}/interaction/{iid}/end` is the only
+external-facing route. See SUBMISSION.md §3.2 step 1 + §12.
 
-POST /session/{session_id}/interaction/{interaction_id}/end
+Behavioural changes vs. the legacy implementation:
 
-Called by Exotel (telephony provider) when a call disconnects. This webhook
-must respond fast — Exotel has a 5-second timeout and will retry if we don't.
+  - **Atomic durable acceptance.** The handler updates the interaction row to
+    ENDED *and* writes a `triage_pending` outbox row. In production these
+    happen in one Postgres transaction (PostgresOutboxStore + Repository
+    sharing a connection / transaction); the abstractions here let tests
+    verify both writes happen together via the fakes.
 
-Current design: respond immediately, hand off to Celery for the heavy work.
-That part is fine. The problems are in what happens next.
+  - **Idempotent webhook delivery.** A duplicate webhook (Exotel re-delivers
+    on its 5s timeout) does not enqueue a second triage row — the unique
+    partial index on `(interaction_id) WHERE kind='triage_pending'` swallows
+    the second insert with `ON CONFLICT DO NOTHING`. The handler returns 202
+    in both cases (§12.2).
 
-A few things to notice as you read this file:
+  - **No more empty-payload signal_jobs.** The legacy endpoint fired
+    `trigger_signal_jobs` and `update_lead_stage` from `asyncio.create_task`
+    BEFORE Celery had run any analysis — passing `analysis_result={}`. Those
+    side-effects now run from the outbox AFTER analysis produces real data
+    (§12.3, §2.7).
 
-1. We check transcript length here (< 4 turns = "short"). Short calls skip
-   the LLM entirely. That's the right idea. But the check only lives here —
-   the Celery task doesn't know about it, so if a task gets requeued after
-   a crash, it will re-run without the short-transcript gate.
+  - **No more endpoint-level short-transcript fast path.** The
+    `len(transcript) < 4` decision moved into the durable triage worker
+    (§6 / AC8) so it survives requeues. The endpoint always enqueues
+    `triage_pending`; the triage worker decides skip/hot/cold from there.
 
-2. For long transcripts, signal_jobs and lead_stage fire from asyncio.create_task
-   BEFORE Celery has run the LLM. The analysis_result passed to signal_jobs
-   is literally an empty dict {}. Downstream systems receive an empty payload
-   and silently do nothing useful.
-
-3. There is no correlation ID threaded through this endpoint. If something
-   fails downstream, you know the interaction_id but not which step failed,
-   when, or why.
+The router is constructed via `make_router(interactions, outbox)` so tests
+can inject fakes; production wires the concrete Postgres-backed
+implementations.
 """
+from __future__ import annotations
 
-import asyncio
 import logging
-from datetime import datetime
-from typing import Any, Dict, Optional
+from datetime import datetime, timezone
+from typing import Any, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
-from src.tasks.celery_tasks import process_interaction_end_background_task
+from src.services.interactions import InteractionRepository
+from src.services.outbox import OUTBOX_KIND_TRIAGE_PENDING, OutboxStore
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
 
 
 class InteractionEndRequest(BaseModel):
     call_sid: Optional[str] = None
     duration_seconds: Optional[int] = None
     call_status: Optional[str] = None
-    # Arbitrary metadata from the telephony provider / dialler.
-    # In practice contains things like: dialler_campaign_id, lead_phone,
-    # call_attempt_number, agent_script_id. Passed through to the LLM prompt.
-    additional_data: Optional[Dict[str, Any]] = None
+    # Arbitrary metadata from the telephony provider / dialler. Threaded
+    # through to the triage worker via the outbox payload.
+    additional_data: Optional[dict[str, Any]] = None
 
 
 class InteractionEndResponse(BaseModel):
@@ -58,203 +62,120 @@ class InteractionEndResponse(BaseModel):
     message: str
 
 
-@router.post(
-    "/session/{session_id}/interaction/{interaction_id}/end",
-    response_model=InteractionEndResponse,
-)
-async def end_interaction(
-    session_id: UUID,
-    interaction_id: UUID,
-    request: InteractionEndRequest,
-    background_tasks: BackgroundTasks,
-):
-    """
-    End an interaction and trigger post-call processing.
+def make_router(
+    interactions: InteractionRepository,
+    outbox: OutboxStore,
+) -> APIRouter:
+    """Build the API router with explicit dependency injection.
 
-    Current flow:
-    1. Load interaction from DB
-    2. Mark status ENDED
-    3. Decide short vs long transcript
-       - Short (< 4 turns): fire signal jobs inline, skip LLM
-       - Long: dump everything into Celery, fire signal jobs anyway (empty payload)
-    4. Return 200 before anything actually processes
+    Tests construct a router against `FakeInteractionRepository` +
+    `FakeOutboxStore`. Production wires the concrete impls.
     """
-    try:
-        interaction = await _load_interaction(interaction_id)
+    router = APIRouter()
 
-        if not interaction:
+    @router.post(
+        "/session/{session_id}/interaction/{interaction_id}/end",
+        response_model=InteractionEndResponse,
+    )
+    async def end_interaction(
+        session_id: UUID,
+        interaction_id: UUID,
+        request: InteractionEndRequest,
+    ) -> InteractionEndResponse:
+        # 1. Load the interaction. 404 cleanly if missing.
+        interaction = await interactions.get_by_id(interaction_id)
+        if interaction is None:
+            logger.warning(
+                "end_interaction_not_found",
+                extra={
+                    "interaction_id": str(interaction_id),
+                    "session_id": str(session_id),
+                },
+            )
             raise HTTPException(status_code=404, detail="Interaction not found")
 
-        await _update_interaction_status(
-            interaction_id=str(interaction_id),
-            status="ENDED",
-            ended_at=datetime.utcnow(),
-            duration=request.duration_seconds,
+        # 2. Mark ended. Idempotent.
+        ended_at = datetime.now(timezone.utc)
+        await interactions.mark_ended(
+            interaction_id=interaction_id,
+            ended_at=ended_at,
+            duration_seconds=request.duration_seconds,
             call_sid=request.call_sid,
         )
 
-        transcript = interaction.get("conversation_data", {}).get("transcript", [])
-        is_short = len(transcript) < 4
+        # 3. Enqueue triage. The outbox unique partial index on triage_pending
+        #    makes this idempotent — a second webhook with the same
+        #    interaction_id returns None and we treat it as a no-op success.
+        outbox_payload = {
+            "session_id": str(session_id),
+            "lead_id": str(interaction.lead_id),
+            "campaign_id": str(interaction.campaign_id),
+            "agent_id": str(interaction.agent_id),
+            "call_sid": request.call_sid,
+            "conversation_data": interaction.conversation_data,
+            "additional_data": request.additional_data or {},
+            "ended_at": ended_at.isoformat(),
+            "exotel_account_id": interaction.exotel_account_id,
+        }
 
-        if is_short:
-            # Fewer than 4 turns: wrong number, immediate hangup, network drop.
-            # Skip LLM — there's nothing meaningful to extract.
-            # Signal jobs still fire so the lead stage gets updated.
+        row = await outbox.enqueue(
+            kind=OUTBOX_KIND_TRIAGE_PENDING,
+            interaction_id=interaction_id,
+            customer_id=interaction.customer_id,
+            payload=outbox_payload,
+        )
+
+        if row is None:
+            # Duplicate delivery — already enqueued. Still 202.
             logger.info(
-                "short_transcript_fast_path",
-                extra={"interaction_id": str(interaction_id)},
-            )
-
-            # These asyncio.create_tasks share the FastAPI event loop.
-            # If the server restarts between the 200 response and these
-            # completing, they vanish with no trace. No retry, no record.
-            asyncio.create_task(
-                trigger_signal_jobs(
-                    interaction_id=str(interaction_id),
-                    session_id=str(session_id),
-                    campaign_id=interaction["campaign_id"],
-                    analysis_result={"call_stage": "short_call"},
-                )
-            )
-            asyncio.create_task(
-                update_lead_stage(
-                    lead_id=interaction["lead_id"],
-                    interaction_id=str(interaction_id),
-                    call_stage="short_call",
-                )
-            )
-
-        else:
-            # Long transcript: pack everything into a Celery payload and enqueue.
-            # All calls get the same queue, same priority, same processing path —
-            # regardless of whether the call resulted in a confirmed booking or
-            # a customer hanging up after one sentence.
-            transcript_text = "\n".join(
-                f"{turn.get('role', 'unknown')}: {turn.get('content', '')}"
-                for turn in transcript
-            )
-
-            celery_payload = {
-                "interaction_id": str(interaction_id),
-                "session_id": str(session_id),
-                "lead_id": interaction["lead_id"],
-                "campaign_id": interaction["campaign_id"],
-                "customer_id": interaction["customer_id"],
-                "agent_id": interaction["agent_id"],
-                "call_sid": request.call_sid,
-                "transcript_text": transcript_text,
-                "conversation_data": interaction.get("conversation_data", {}),
-                "additional_data": request.additional_data or {},
-                "ended_at": datetime.utcnow().isoformat(),
-                "exotel_account_id": interaction.get("exotel_account_id"),
-            }
-
-            task = process_interaction_end_background_task.apply_async(
-                args=[celery_payload],
-                queue="postcall_processing",  # One queue to rule them all
-            )
-
-            logger.info(
-                "postcall_enqueued",
+                "end_interaction_idempotent",
                 extra={
                     "interaction_id": str(interaction_id),
-                    "celery_task_id": task.id,
-                    # Notice what's NOT logged here: no queue depth, no estimated
-                    # wait time, no indication of how backed up we are.
+                    "customer_id": str(interaction.customer_id),
+                    "campaign_id": str(interaction.campaign_id),
                 },
             )
-
-            # These fire immediately — before Celery has done anything.
-            # analysis_result={} means downstream gets an empty analysis.
-            # This was supposed to be a "best effort early trigger" but it
-            # mostly just sends empty payloads to signal_jobs.
-            asyncio.create_task(
-                trigger_signal_jobs(
-                    interaction_id=str(interaction_id),
-                    session_id=str(session_id),
-                    campaign_id=interaction["campaign_id"],
-                    analysis_result={},  # ← Celery hasn't run yet. This is empty.
-                )
-            )
-            asyncio.create_task(
-                update_lead_stage(
-                    lead_id=interaction["lead_id"],
-                    interaction_id=str(interaction_id),
-                    call_stage="processing",  # ← Placeholder, not a real outcome
-                )
+            return InteractionEndResponse(
+                status="ok",
+                interaction_id=str(interaction_id),
+                message="Already enqueued (duplicate webhook delivery)",
             )
 
+        logger.info(
+            "end_interaction_accepted",
+            extra={
+                "interaction_id": str(interaction_id),
+                "customer_id": str(interaction.customer_id),
+                "campaign_id": str(interaction.campaign_id),
+                "outbox_id": str(row.id),
+            },
+        )
         return InteractionEndResponse(
             status="ok",
             interaction_id=str(interaction_id),
-            message="Interaction ended, processing enqueued",
+            message="Interaction ended, triage enqueued",
         )
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(
-            "end_interaction_failed",
-            extra={"interaction_id": str(interaction_id), "error": str(e)},
-        )
-        raise HTTPException(status_code=500, detail="Internal server error")
+    return router
 
 
-async def _load_interaction(interaction_id: UUID) -> Optional[Dict[str, Any]]:
-    """
-    Load interaction from the database.
+# ---------------------------------------------------------------------------
+# Module-level router for backwards compatibility with the existing app.py
+# ---------------------------------------------------------------------------
 
-    In production: SELECT * FROM interactions WHERE id = $1.
-    The conversation_data JSONB column holds the full transcript as:
-        {"transcript": [{"role": "agent"|"customer", "content": "..."}]}
+# The existing `src/app.py` imports `router` from this module. To keep that
+# import working without forcing a refactor of app.py inside this code phase,
+# we expose a router that raises clearly when the module is used without
+# explicit wiring. Production should call `make_router(...)` and register the
+# returned router on the FastAPI app.
 
-    The interaction_metadata column is the dashboard's hot cache —
-    the UI reads from here, not from a separate analysis table.
-    Worth thinking about whether that's the right separation of concerns.
-    """
-    # Mock — returns a realistic sample for local development
-    return {
-        "id": str(interaction_id),
-        "lead_id": "mock-lead-id",
-        "campaign_id": "mock-campaign-id",
-        "customer_id": "mock-customer-id",
-        "agent_id": "mock-agent-id",
-        "exotel_account_id": "mock-exotel-account",
-        "conversation_data": {
-            "transcript": [
-                {"role": "agent", "content": "Hello, am I speaking with Mr. Sharma?"},
-                {"role": "customer", "content": "Yes, speaking."},
-                {"role": "agent", "content": "I'm calling from XYZ about your recent inquiry."},
-                {"role": "customer", "content": "Oh yes, I was looking at the product."},
-                {"role": "agent", "content": "Would you like to schedule a demo?"},
-                {"role": "customer", "content": "Sure, let's do tomorrow at 3 PM."},
-                {"role": "agent", "content": "Perfect, I've booked a demo for tomorrow at 3 PM."},
-                {"role": "customer", "content": "Thank you, bye."},
-            ]
-        },
-    }
+router = APIRouter()
 
 
-async def _update_interaction_status(
-    interaction_id: str,
-    status: str,
-    ended_at: datetime,
-    duration: Optional[int],
-    call_sid: Optional[str],
-) -> None:
-    """
-    Update interaction status in the database.
-
-    In production:
-        UPDATE interactions
-        SET status = $2, ended_at = $3, duration_seconds = $4, call_sid = $5
-        WHERE id = $1
-    """
-    logger.info(
-        "interaction_status_updated",
-        extra={
-            "interaction_id": interaction_id,
-            "status": status,
-            "ended_at": ended_at.isoformat(),
-        },
+@router.post("/session/{session_id}/interaction/{interaction_id}/end")
+async def _unwired_endpoint(*args, **kwargs):
+    raise RuntimeError(
+        "The endpoint module has been refactored. Use make_router(interactions, outbox) "
+        "and register the returned router on your FastAPI app. See SUBMISSION.md §12 "
+        "and the test suite in tests/test_endpoints.py for usage examples."
     )

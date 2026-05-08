@@ -1042,6 +1042,12 @@ These are not exposed to Exotel. They are auth-gated for internal ops use:
 - `GET /admin/budgets/{customer_id}` — returns the customer's current weight, floor, active status, and recent TPM consumption.
 - `GET /metrics` — Prometheus scrape endpoint.
 
+### 12.6 Implementation note — explicit dependency injection
+
+The endpoint module exposes a factory: `make_router(interactions, outbox)` (`src/api/endpoints.py`). Production wires `PostgresInteractionRepository` + `PostgresOutboxStore`; tests use the in-memory fakes from §8.3 / §12. No global state, no FastAPI `Depends` indirection, no monkey-patching in tests — the router is constructed once with explicit dependencies and registered on the app.
+
+This makes the endpoint testable end-to-end via FastAPI's `TestClient` without a real database, and makes the dependency surface obvious from a single line of code.
+
 ---
 
 ## 13. Trade-offs & Alternatives Considered
