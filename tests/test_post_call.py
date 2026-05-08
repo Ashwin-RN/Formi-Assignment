@@ -2,13 +2,41 @@
 Tests for the current post-call processing system.
 
 These tests document the EXISTING behaviour — including its problems.
-Your solution should make these tests obsolete and replace them with
-tests that validate the new architecture.
+Our solution makes them obsolete; they are superseded by:
+  - tests/test_scheduler.py     (rate-limit awareness + AC2)
+  - tests/test_triage.py        (lane assignment + AC8)
+  - tests/test_recording.py     (AC4)
+  - tests/test_outbox.py        (AC3 / AC5 / AC6)
+  - tests/test_load_ac1.py      (AC1, coming in 9g)
+
+The old PostCallProcessor depends on a live Redis (its circuit_breaker imports
+redis_client at module level). This whole file is skipped when Redis is not
+reachable — it documents the legacy fragility (§2.4) but does not block the
+new test suite. Once the legacy code is retired in the endpoint refactor (9e),
+this file can be deleted.
 """
+
+from __future__ import annotations
 
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 from datetime import datetime
+
+# If a live Redis is not reachable, the legacy code under test cannot even be
+# constructed. Skip the whole module rather than emit a misleading failure.
+pytest.importorskip("redis")
+try:
+    import redis
+    _probe = redis.Redis(host="localhost", port=6379, socket_connect_timeout=0.5)
+    _probe.ping()
+    _probe.close()
+except Exception:
+    pytest.skip(
+        "Legacy post-call tests require a live Redis on localhost:6379. "
+        "These tests document existing behaviour and are superseded by the new "
+        "test suite (test_scheduler.py et al.). Run docker-compose up to enable.",
+        allow_module_level=True,
+    )
 
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
 

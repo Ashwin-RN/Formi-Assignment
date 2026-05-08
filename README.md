@@ -198,7 +198,7 @@ Implement the highest-impact parts of your design. The scope is deliberately lar
 
 ## Rules
 
-- **You may use AI tools** (Copilot, ChatGPT, Claude, etc.). This is explicitly allowed.
+- **You may use AI tools** (Copilot, ChatGPT, etc.). This is explicitly allowed.
   - You must be able to **explain every design decision** in your submission and in the follow-up discussion
   - AI-generated design that isn't adapted to this specific system will be visible
   - AI-generated code that doesn't integrate with the existing codebase is penalised
