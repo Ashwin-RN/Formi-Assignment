@@ -715,6 +715,8 @@ attempt         — for retries
 
 Plus event-specific fields. This is the discipline that makes "debug a 3-day-old failure" a 30-second query rather than a multi-hour archaeology dig.
 
+The structured emitter is `src/utils/logging.py` — a JSON formatter plus a PII-redaction filter that strips phone numbers, emails, and known-PII keys (transcripts, recording URLs) before output (§11.2). The phone-redaction regex was tightened during implementation: the obvious pattern `\+?\d{10,15}\b` matches the trailing 12-digit segment of UUIDs (`...0000-000000000001`) — a real false positive caught by our own test suite. The shipped pattern uses negative lookbehind/lookahead on `[-\w]` to anchor only on real phone-number-shaped digit runs.
+
 ### 9.2 Where the data lives
 
 Three layers, addressing different questions:
